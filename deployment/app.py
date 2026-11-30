@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import pathlib
+import urllib.request
 from typing import Any
 
 import joblib
@@ -21,6 +23,37 @@ ARTIFACT_FILES = {
     "preprocessing": "preprocessing_artifacts.joblib",
     "lgbm": "best_lgbm.joblib",
     "xgb": "best_xgb.joblib",
+}
+
+CATEGORY_LABELS: dict[str, tuple[str, str]] = {
+    "Track Excavators (TEX)": ("TEX", "Track Excavators"),
+    "Motor Graders (MG)": ("MG", "Motor Graders"),
+    "Wheel Loader (WL)": ("WL", "Wheel Loader"),
+    "Track Type Tractors (TTT)": ("TTT", "Track Type Tractors"),
+    "Backhoe Loaders (BL)": ("BL", "Backhoe Loaders"),
+    "Skid Steer Loaders (SSL)": ("SSL", "Skid Steer Loaders"),
+}
+
+CURRENCY_OPTIONS: dict[str, tuple[str, str]] = {
+    "USD ($)": ("USD", "$"),
+    "INR (₹)": ("INR", "₹"),
+    "EUR (€)": ("EUR", "€"),
+    "GBP (£)": ("GBP", "£"),
+    "AED (د.إ)": ("AED", "AED "),
+    "CAD (C$)": ("CAD", "C$"),
+    "AUD (A$)": ("AUD", "A$"),
+    "JPY (¥)": ("JPY", "¥"),
+}
+
+FALLBACK_USD_RATES: dict[str, float] = {
+    "USD": 1.0,
+    "INR": 84.5,
+    "EUR": 0.92,
+    "GBP": 0.79,
+    "AED": 3.6725,
+    "CAD": 1.40,
+    "AUD": 1.54,
+    "JPY": 154.0,
 }
 
 VALIDATION_BENCHMARKS = pd.DataFrame(
@@ -87,6 +120,42 @@ def _default_choice(ui_choices: dict[str, list[Any]], col: str, fallback: Any) -
     return fallback
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_live_usd_rates() -> tuple[dict[str, float], str, bool]:
+    """Fetch live USD exchange rates from free public market APIs (cached 1 hour)."""
+    endpoints = [
+        ("https://open.er-api.com/v6/latest/USD", "rates", "open.er-api.com"),
+        ("https://api.frankfurter.app/latest?from=USD", "rates", "frankfurter.app"),
+    ]
+    for url, key, source_name in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            rates = payload.get(key, {})
+            if isinstance(rates, dict) and rates:
+                merged = dict(FALLBACK_USD_RATES)
+                for code, val in rates.items():
+                    if isinstance(val, (int, float)) and val > 0:
+                        merged[str(code).upper()] = float(val)
+                merged["USD"] = 1.0
+                updated = str(
+                    payload.get("time_last_update_utc")
+                    or payload.get("date")
+                    or "Live"
+                )
+                return merged, f"{source_name} ({updated})", True
+        except Exception:
+            continue
+    return dict(FALLBACK_USD_RATES), "Offline fallback estimate", False
+
+
+def _format_currency(amount_usd: float, code: str, symbol: str, rate: float) -> str:
+    """Format a USD prediction into the chosen currency."""
+    converted = amount_usd * rate
+    return f"{symbol}{converted:,.0f}"
+
+
 def _clean_select(label: str, options: list[Any], fallback: Any, key: str) -> str:
     """Render a clean dropdown populated from training data."""
     opts = [str(o) for o in options] if options else [str(fallback)]
@@ -114,6 +183,25 @@ def main() -> None:
         st.stop()
 
     ui_choices = artifacts.get("ui_choices", {})
+    usd_rates, rate_source, is_live_rate = fetch_live_usd_rates()
+
+    cur_col1, cur_col2 = st.columns([1, 2])
+    with cur_col1:
+        selected_currency = st.selectbox(
+            "Display Currency",
+            options=list(CURRENCY_OPTIONS.keys()),
+            index=1,  # Default to INR (₹) with live USD->INR conversion; USD ($) is one click away
+            key="display_currency",
+        )
+    cur_code, cur_symbol = CURRENCY_OPTIONS[selected_currency]
+    cur_rate = usd_rates.get(cur_code, 1.0)
+    with cur_col2:
+        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        if cur_code == "USD":
+            st.caption(f"Base model currency: **USD** (1 USD = {usd_rates.get('INR', 84.5):.2f} INR • {rate_source})")
+        else:
+            status_tag = "Live rate" if is_live_rate else "Estimated rate"
+            st.caption(f"{status_tag}: **1 USD = {cur_rate:,.2f} {cur_code}** • Source: {rate_source}")
 
     tab_predict, tab_batch, tab_perf = st.tabs(
         ["Price Estimator", "Batch CSV Upload", "Model Performance"]
@@ -124,8 +212,12 @@ def main() -> None:
             c1, c2 = st.columns(2)
 
             with c1:
-                manufacture_year = st.number_input(
-                    "Manufacture Year", min_value=1950, max_value=2026, value=2006, step=1
+                year_options = list(range(2026, 1949, -1))
+                manufacture_year = st.selectbox(
+                    "Manufacture Year",
+                    options=year_options,
+                    index=year_options.index(2006),
+                    key="manufacture_year",
                 )
                 hours_meter = st.number_input(
                     "Operational Hours", min_value=0, max_value=500_000, value=3200, step=100
@@ -135,22 +227,24 @@ def main() -> None:
                 )
 
             with c2:
-                spec_base = _clean_select(
-                    "Equipment Model / Base Class",
-                    ui_choices.get("Spec_BaseClass", ["Missing"]),
-                    "Missing",
+                spec_base = st.selectbox(
+                    "Model Series (Base Class)",
+                    options=[str(o) for o in ui_choices.get("Spec_BaseClass", ["320"])],
+                    index=0,
                     key="spec_base",
+                    help="Equipment model series such as 320, D6, 950, PC200, or 580.",
                 )
-                inv_cat = _clean_select(
+                selected_cat_label = st.selectbox(
                     "Equipment Category",
-                    ui_choices.get("InventoryGroupCategory", ["Missing"]),
-                    "Missing",
-                    key="inv_cat",
+                    options=list(CATEGORY_LABELS.keys()),
+                    index=0,
+                    key="inv_cat_label",
                 )
+                inv_cat, inv_desc = CATEGORY_LABELS[selected_cat_label]
                 region_code = _clean_select(
-                    "Sale Region",
-                    ui_choices.get("RegionCode", ["Missing"]),
-                    "Missing",
+                    "Sale Region (US State)",
+                    ui_choices.get("RegionCode", ["Florida"]),
+                    "Florida",
                     key="region",
                 )
 
@@ -182,12 +276,6 @@ def main() -> None:
                         key="cabin",
                     )
                 with a2:
-                    inv_desc = _clean_select(
-                        "Group Description",
-                        ui_choices.get("InventoryGroupDescription", ["Missing"]),
-                        "Missing",
-                        key="inv_desc",
-                    )
                     spec_sub = _clean_select(
                         "Sub Class",
                         ui_choices.get("Spec_SubClass", ["Missing"]),
@@ -263,14 +351,33 @@ def main() -> None:
             )
 
             machine_age = max(0, min(100, transaction_date.year - int(manufacture_year)))
+            st.session_state["last_pred"] = {
+                "final_usd": float(final_p[0]),
+                "lgb_usd": float(lgb_p[0]) if lgb_p is not None else None,
+                "xgb_usd": float(xgb_p[0]) if xgb_p is not None else None,
+                "machine_age": machine_age,
+                "hours_meter": float(hours_meter),
+            }
 
-            st.success(f"### Estimated Selling Price: **${final_p[0]:,.0f}**")
+        if "last_pred" in st.session_state:
+            lp = st.session_state["last_pred"]
+            converted_str = _format_currency(lp["final_usd"], cur_code, cur_symbol, cur_rate)
+            if cur_code == "USD":
+                st.success(f"### Estimated Selling Price: **{converted_str}**")
+            else:
+                st.success(
+                    f"### Estimated Selling Price: **{converted_str}** "
+                    f"*(USD ${lp['final_usd']:,.0f})*"
+                )
 
             m1, m2, m3 = st.columns(3)
-            m1.metric("Machine Age", f"{machine_age} yrs")
-            m2.metric("Usage Rate", f"{hours_meter / (machine_age + 1):,.0f} hrs/yr")
-            if lgb_p is not None and xgb_p is not None:
-                m3.metric("Model Spread", f"${abs(lgb_p[0] - xgb_p[0]):,.0f}")
+            m1.metric("Machine Age", f"{lp['machine_age']} yrs")
+            m2.metric("Usage Rate", f"{lp['hours_meter'] / (lp['machine_age'] + 1):,.0f} hrs/yr")
+            if lp["lgb_usd"] is not None and lp["xgb_usd"] is not None:
+                spread_str = _format_currency(
+                    abs(lp["lgb_usd"] - lp["xgb_usd"]), cur_code, cur_symbol, cur_rate
+                )
+                m3.metric("Model Spread", spread_str)
             else:
                 m3.metric("Engine", "LightGBM")
 
@@ -298,10 +405,13 @@ def main() -> None:
                         else pd.RangeIndex(1, len(raw_batch) + 1)
                     )
                     out_df = pd.DataFrame({"TransactionID": tx_ids, "TargetValue": final_p})
+                    if cur_code != "USD":
+                        out_df[f"TargetValue_{cur_code}"] = final_p * cur_rate
 
                 c1, c2 = st.columns(2)
                 c1.metric("Rows Predicted", f"{len(out_df):,}")
-                c2.metric("Average Price", f"${out_df['TargetValue'].mean():,.0f}")
+                avg_str = _format_currency(float(out_df["TargetValue"].mean()), cur_code, cur_symbol, cur_rate)
+                c2.metric(f"Average Price ({cur_code})", avg_str)
                 st.dataframe(out_df.head(15), use_container_width=True, hide_index=True)
                 st.download_button(
                     label="Download submission.csv",
