@@ -15,7 +15,6 @@ An end-to-end tabular machine learning pipeline and production **Streamlit** web
 
 ---
 
-## Author
 
 | Field | Details |
 | :--- | :--- |
