@@ -382,7 +382,47 @@ def main() -> None:
                 m3.metric("Engine", "LightGBM")
 
     with tab_batch:
-        st.write("Upload a CSV file matching the test dataset format to generate batch predictions.")
+        st.write(
+            "Upload a CSV file using the simple 7-column template below (or the full Kaggle `test.csv`). "
+            "Any omitted optional columns are filled automatically."
+        )
+        sample_template = pd.DataFrame(
+            [
+                {
+                    "ManufactureYear": 2006,
+                    "OperationalHoursMeter": 3200,
+                    "TransactionDate": "2012-06-15",
+                    "Spec_BaseClass": "320",
+                    "InventoryGroupCategory": "TEX",
+                    "InventoryGroupDescription": "Track Excavators",
+                    "RegionCode": "Florida",
+                },
+                {
+                    "ManufactureYear": 2005,
+                    "OperationalHoursMeter": 4800,
+                    "TransactionDate": "2012-07-10",
+                    "Spec_BaseClass": "D6",
+                    "InventoryGroupCategory": "TTT",
+                    "InventoryGroupDescription": "Track Type Tractors",
+                    "RegionCode": "Texas",
+                },
+                {
+                    "ManufactureYear": 2008,
+                    "OperationalHoursMeter": 1450,
+                    "TransactionDate": "2012-08-22",
+                    "Spec_BaseClass": "950",
+                    "InventoryGroupCategory": "WL",
+                    "InventoryGroupDescription": "Wheel Loader",
+                    "RegionCode": "California",
+                },
+            ]
+        )
+        st.download_button(
+            label="Download Sample CSV Template (7 columns)",
+            data=sample_template.to_csv(index=False).encode("utf-8"),
+            file_name="equipment_batch_template.csv",
+            mime="text/csv",
+        )
         uploaded = st.file_uploader("Choose a CSV file", type=["csv"])
 
         if uploaded is not None:
