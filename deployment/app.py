@@ -383,45 +383,25 @@ def main() -> None:
 
     with tab_batch:
         st.write(
-            "Upload a CSV file using the simple 7-column template below (or the full Kaggle `test.csv`). "
-            "Any omitted optional columns are filled automatically."
+            "Upload a CSV file containing the **7 minimum recommended columns** below for accurate predictions "
+            "(or upload the full Kaggle `test.csv`). Any omitted optional columns are filled automatically."
         )
-        sample_template = pd.DataFrame(
+        min_cols_guide = pd.DataFrame(
             [
-                {
-                    "ManufactureYear": 2006,
-                    "OperationalHoursMeter": 3200,
-                    "TransactionDate": "2012-06-15",
-                    "Spec_BaseClass": "320",
-                    "InventoryGroupCategory": "TEX",
-                    "InventoryGroupDescription": "Track Excavators",
-                    "RegionCode": "Florida",
-                },
-                {
-                    "ManufactureYear": 2005,
-                    "OperationalHoursMeter": 4800,
-                    "TransactionDate": "2012-07-10",
-                    "Spec_BaseClass": "D6",
-                    "InventoryGroupCategory": "TTT",
-                    "InventoryGroupDescription": "Track Type Tractors",
-                    "RegionCode": "Texas",
-                },
-                {
-                    "ManufactureYear": 2008,
-                    "OperationalHoursMeter": 1450,
-                    "TransactionDate": "2012-08-22",
-                    "Spec_BaseClass": "950",
-                    "InventoryGroupCategory": "WL",
-                    "InventoryGroupDescription": "Wheel Loader",
-                    "RegionCode": "California",
-                },
+                {"Column Name": "ManufactureYear", "Example": "2006", "Description": "Year equipment was manufactured"},
+                {"Column Name": "OperationalHoursMeter", "Example": "3200", "Description": "Operating meter hours"},
+                {"Column Name": "TransactionDate", "Example": "2012-06-15", "Description": "Sale / auction date (YYYY-MM-DD)"},
+                {"Column Name": "Spec_BaseClass", "Example": "320, D6, 950", "Description": "Equipment model series"},
+                {"Column Name": "InventoryGroupCategory", "Example": "TEX, MG, WL, TTT, BL, SSL", "Description": "Short equipment category code"},
+                {"Column Name": "InventoryGroupDescription", "Example": "Track Excavators", "Description": "Full equipment category name"},
+                {"Column Name": "RegionCode", "Example": "Florida, Texas", "Description": "US sale state / region"},
             ]
         )
-        st.download_button(
-            label="Download Sample CSV Template (7 columns)",
-            data=sample_template.to_csv(index=False).encode("utf-8"),
-            file_name="equipment_batch_template.csv",
-            mime="text/csv",
+        st.markdown("**Minimum Recommended Columns for Better Prediction**")
+        st.dataframe(min_cols_guide, use_container_width=True, hide_index=True)
+        st.caption(
+            "Optional columns for even higher accuracy: `TransactionID`, `ProductConfigID`, "
+            "`FunctionalClassification`, `VendorPartnerID`, `CabinType`, `DrivetrainType`, `UtilizationTier`."
         )
         uploaded = st.file_uploader("Choose a CSV file", type=["csv"])
 
