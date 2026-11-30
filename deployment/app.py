@@ -424,18 +424,19 @@ def main() -> None:
                         if "TransactionID" in raw_batch.columns
                         else pd.RangeIndex(1, len(raw_batch) + 1)
                     )
-                    out_df = pd.DataFrame({"TransactionID": tx_ids, "TargetValue": final_p})
+                    submission_df = pd.DataFrame({"TransactionID": tx_ids, "TargetValue": final_p})
+                    preview_df = submission_df.copy()
                     if cur_code != "USD":
-                        out_df[f"TargetValue_{cur_code}"] = final_p * cur_rate
+                        preview_df[f"TargetValue_{cur_code}"] = final_p * cur_rate
 
                 c1, c2 = st.columns(2)
-                c1.metric("Rows Predicted", f"{len(out_df):,}")
-                avg_str = _format_currency(float(out_df["TargetValue"].mean()), cur_code, cur_symbol, cur_rate)
+                c1.metric("Rows Predicted", f"{len(submission_df):,}")
+                avg_str = _format_currency(float(submission_df["TargetValue"].mean()), cur_code, cur_symbol, cur_rate)
                 c2.metric(f"Average Price ({cur_code})", avg_str)
-                st.dataframe(out_df.head(15), use_container_width=True, hide_index=True)
+                st.dataframe(preview_df.head(15), use_container_width=True, hide_index=True)
                 st.download_button(
-                    label="Download submission.csv",
-                    data=out_df.to_csv(index=False).encode("utf-8"),
+                    label="Download submission.csv (Kaggle 2-column format)",
+                    data=submission_df.to_csv(index=False).encode("utf-8"),
                     file_name="submission.csv",
                     mime="text/csv",
                 )
