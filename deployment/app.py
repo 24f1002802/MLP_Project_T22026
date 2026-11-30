@@ -14,7 +14,18 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from preprocessing import predict_prices
+from preprocessing import REQUIRED_RAW_DEFAULTS, predict_prices
+
+RECOMMENDED_BATCH_COLS: tuple[str, ...] = (
+    "ManufactureYear",
+    "OperationalHoursMeter",
+    "TransactionDate",
+    "Spec_BaseClass",
+    "InventoryGroupCategory",
+    "InventoryGroupDescription",
+    "RegionCode",
+)
+EQUIPMENT_FEATURE_COLS: set[str] = set(REQUIRED_RAW_DEFAULTS.keys()) - {"TransactionID", "AssetID"}
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 ARTIFACTS_DIR = APP_DIR / "artifacts"
@@ -406,40 +417,102 @@ def main() -> None:
         uploaded = st.file_uploader("Choose a CSV file", type=["csv"])
 
         if uploaded is not None:
-            raw_batch = pd.read_csv(uploaded, low_memory=False)
-            st.caption(f"Loaded {len(raw_batch):,} rows.")
-
-            if st.button("Predict All Rows", type="primary"):
-                with st.spinner("Running predictions..."):
-                    final_p, _, _ = predict_prices(
-                        raw_batch,
-                        artifacts=artifacts,
-                        lgbm_model=lgbm_model,
-                        xgb_model=xgb_model,
-                        lgb_weight=0.70,
-                        xgb_weight=0.30,
-                    )
-                    tx_ids = (
-                        raw_batch["TransactionID"]
-                        if "TransactionID" in raw_batch.columns
-                        else pd.RangeIndex(1, len(raw_batch) + 1)
-                    )
-                    submission_df = pd.DataFrame({"TransactionID": tx_ids, "TargetValue": final_p})
-                    preview_df = submission_df.copy()
-                    if cur_code != "USD":
-                        preview_df[f"TargetValue_{cur_code}"] = final_p * cur_rate
-
-                c1, c2 = st.columns(2)
-                c1.metric("Rows Predicted", f"{len(submission_df):,}")
-                avg_str = _format_currency(float(submission_df["TargetValue"].mean()), cur_code, cur_symbol, cur_rate)
-                c2.metric(f"Average Price ({cur_code})", avg_str)
-                st.dataframe(preview_df.head(15), use_container_width=True, hide_index=True)
-                st.download_button(
-                    label="Download submission.csv (Kaggle 2-column format)",
-                    data=submission_df.to_csv(index=False).encode("utf-8"),
-                    file_name="submission.csv",
-                    mime="text/csv",
+            raw_batch = None
+            try:
+                raw_batch = pd.read_csv(uploaded, low_memory=False)
+            except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, ValueError) as exc:
+                st.error(
+                    f"Could not read this file as a valid CSV ({type(exc).__name__}). "
+                    "Please upload a properly formatted UTF-8 `.csv` file."
                 )
+            except Exception as exc:
+                st.error(f"Unexpected error reading CSV file: {exc}")
+
+            if raw_batch is not None:
+                if raw_batch.empty:
+                    st.error("The uploaded CSV file has 0 data rows.")
+                else:
+                    matched_cols = [c for c in raw_batch.columns if c in EQUIPMENT_FEATURE_COLS]
+                    if len(matched_cols) < 2:
+                        st.error(
+                            "This CSV does not match the heavy equipment dataset schema. "
+                            "Include at least 2 equipment columns such as `ManufactureYear`, "
+                            "`OperationalHoursMeter`, `TransactionDate`, `Spec_BaseClass`, "
+                            "`InventoryGroupCategory`, `InventoryGroupDescription`, or `RegionCode`."
+                        )
+                    else:
+                        missing_rec = [c for c in RECOMMENDED_BATCH_COLS if c not in raw_batch.columns]
+                        st.caption(f"Loaded {len(raw_batch):,} rows and {raw_batch.shape[1]} columns.")
+                        if missing_rec:
+                            st.warning(
+                                "Missing recommended columns (defaults will be used, which may reduce accuracy): "
+                                + ", ".join(f"`{c}`" for c in missing_rec)
+                            )
+
+                        if st.button("Predict All Rows", type="primary"):
+                            chunk_size = 10_000
+                            total_rows = len(raw_batch)
+                            preds_list: list[np.ndarray] = []
+
+                            if total_rows > chunk_size:
+                                progress = st.progress(0.0, text="Running chunked predictions...")
+                                for start in range(0, total_rows, chunk_size):
+                                    end = min(start + chunk_size, total_rows)
+                                    chunk_p, _, _ = predict_prices(
+                                        raw_batch.iloc[start:end],
+                                        artifacts=artifacts,
+                                        lgbm_model=lgbm_model,
+                                        xgb_model=xgb_model,
+                                        lgb_weight=0.70,
+                                        xgb_weight=0.30,
+                                    )
+                                    preds_list.append(chunk_p)
+                                    progress.progress(
+                                        end / total_rows,
+                                        text=f"Predicted {end:,} / {total_rows:,} rows...",
+                                    )
+                                progress.empty()
+                                final_p = np.concatenate(preds_list)
+                            else:
+                                with st.spinner("Running predictions..."):
+                                    final_p, _, _ = predict_prices(
+                                        raw_batch,
+                                        artifacts=artifacts,
+                                        lgbm_model=lgbm_model,
+                                        xgb_model=xgb_model,
+                                        lgb_weight=0.70,
+                                        xgb_weight=0.30,
+                                    )
+
+                            tx_ids = (
+                                raw_batch["TransactionID"]
+                                if "TransactionID" in raw_batch.columns
+                                else pd.RangeIndex(1, total_rows + 1)
+                            )
+                            submission_df = pd.DataFrame({"TransactionID": tx_ids, "TargetValue": final_p})
+                            preview_df = submission_df.copy()
+                            if cur_code != "USD":
+                                preview_df[f"TargetValue_{cur_code}"] = final_p * cur_rate
+
+                            c1, c2 = st.columns(2)
+                            c1.metric("Rows Predicted", f"{len(submission_df):,}")
+                            avg_str = _format_currency(
+                                float(submission_df["TargetValue"].mean()), cur_code, cur_symbol, cur_rate
+                            )
+                            c2.metric(f"Average Price ({cur_code})", avg_str)
+
+                            shown_n = min(15, len(preview_df))
+                            st.caption(
+                                f"Showing first {shown_n} of {len(preview_df):,} rows "
+                                "(download `submission.csv` for all rows)."
+                            )
+                            st.dataframe(preview_df.head(15), use_container_width=True, hide_index=True)
+                            st.download_button(
+                                label="Download submission.csv (Kaggle 2-column format)",
+                                data=submission_df.to_csv(index=False).encode("utf-8"),
+                                file_name="submission.csv",
+                                mime="text/csv",
+                            )
 
     with tab_perf:
         st.write("Validation RMSLE on the 85:15 holdout split (lower is better):")
