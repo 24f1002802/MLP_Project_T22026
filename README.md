@@ -23,7 +23,6 @@ An end-to-end tabular machine learning pipeline and production **Streamlit** web
 | **Roll Number** | `24F1002802` |
 | **Program** | IIT Madras BS Degree Program (Data Science & Applications) |
 | **Course** | Machine Learning Project (Term 2, 2026) |
-| **Email** | 24f1002802@ds.study.iitm.ac.in |
 | **LinkedIn** | [linkedin.com/in/shubham-yadav-402483345](https://www.linkedin.com/in/shubham-yadav-402483345/) |
 
 ---
