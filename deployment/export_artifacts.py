@@ -1,25 +1,12 @@
-"""Export trained LightGBM/XGBoost models and exact preprocessing artifacts from Kaggle.
+"""Export trained LightGBM/XGBoost/CatBoost models and preprocessing artifacts.
 
-Two ways to run on Kaggle:
-1. Fast standalone (~2-5 min, NO 10-hour RandomizedSearchCV):
-   Uses the already-tuned best hyperparameters from Cells 69 & 72 of
-   `24f1002802-notebook-2026t2.ipynb`:
-       from export_artifacts import quick_train_and_export
-       quick_train_and_export(
-           raw_train_path="/kaggle/input/competitions/heavy-equipment-selling-price-prediction-challenge/train.csv",
-           raw_test_path="/kaggle/input/competitions/heavy-equipment-selling-price-prediction-challenge/test.csv",
-           output_dir="/kaggle/working/deployment_artifacts",
-       )
-
-2. Export already-trained models in memory:
-       from export_artifacts import export_deployment_artifacts
-       export_deployment_artifacts(
-           raw_train_path="/kaggle/input/competitions/heavy-equipment-selling-price-prediction-challenge/train.csv",
-           raw_test_path="/kaggle/input/competitions/heavy-equipment-selling-price-prediction-challenge/test.csv",
-           best_lgbm=best_lgbm,
-           best_xgb=best_xgb,
-           output_dir="/kaggle/working/deployment_artifacts",
-       )
+Mirrors the exact pipeline from ``24f1002802-notebook-2026t2(updated).ipynb``:
+- Drops ``TransactionID`` and >90% missing columns
+- Pre-imputation ``ManufactureYear_IS_1001``, ``OperationalHoursMeter_IS_ZERO``, and ``_MISS`` flags
+- Temporal features + ``DaysSinceStart``, 99.5th-percentile hours clipping, ``Spec_BaseClass`` group medians
+- Relative group features (``Age_Diff_From_Base``, ``Hours_Ratio_To_Base``)
+- Frequency encoding + leak-free train-only integer category mapping
+- Smoothed Bayesian log-target encoding (``smooth=10``) with 5-fold OOF on train
 """
 
 from __future__ import annotations
@@ -31,164 +18,180 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import KFold
-from sklearn.preprocessing import LabelEncoder
 
 try:
     from preprocessing import (
         DROP_MISSING_COLS,
         FREQ_COLS,
         TARGET_ENCODE_COLS,
-        engineer_domain_features,
+        add_temporal_and_domain_features,
+        prepare_base_features,
     )
 except ModuleNotFoundError:
-    # Support Kaggle Dataset uploads under /kaggle/input/*/preprocessing.py
     kaggle_input = pathlib.Path("/kaggle/input")
     if kaggle_input.exists():
         for match in kaggle_input.rglob("preprocessing.py"):
             sys.path.insert(0, str(match.parent))
             break
-    try:
-        from preprocessing import (
-            DROP_MISSING_COLS,
-            FREQ_COLS,
-            TARGET_ENCODE_COLS,
-            engineer_domain_features,
-        )
-    except ModuleNotFoundError as exc:
-        # Support pasting preprocessing.py into an earlier Kaggle notebook cell
-        if not all(
-            name in globals()
-            for name in (
-                "DROP_MISSING_COLS",
-                "FREQ_COLS",
-                "TARGET_ENCODE_COLS",
-                "engineer_domain_features",
-            )
-        ):
-            raise ModuleNotFoundError(
-                "Could not find `preprocessing.py`. Either upload `preprocessing.py` alongside "
-                "`export_artifacts.py`, or paste the contents of `preprocessing.py` into a cell "
-                "above and run it first."
-            ) from exc
+    from preprocessing import (
+        DROP_MISSING_COLS,
+        FREQ_COLS,
+        TARGET_ENCODE_COLS,
+        add_temporal_and_domain_features,
+        prepare_base_features,
+    )
 
-
-BEST_XGB_PARAMS: dict[str, Any] = {
-    "objective": "reg:squarederror",
-    "tree_method": "hist",
-    "random_state": 42,
-    "n_jobs": -1,
-    "subsample": 0.8,
-    "reg_lambda": 2,
-    "reg_alpha": 0.1,
-    "n_estimators": 3000,
-    "min_child_weight": 7,
-    "max_depth": 12,
-    "learning_rate": 0.01,
-    "gamma": 0,
-    "colsample_bytree": 0.8,
-}
 
 BEST_LGBM_PARAMS: dict[str, Any] = {
-    "random_state": 42,
-    "verbose": -1,
-    "n_jobs": -1,
-    "subsample": 0.8,
-    "num_leaves": 511,
-    "n_estimators": 3000,
+    "n_estimators": 1500,
+    "learning_rate": 0.025,
+    "num_leaves": 255,
     "min_child_samples": 20,
-    "learning_rate": 0.02,
+    "subsample": 0.8,
+    "subsample_freq": 1,
     "colsample_bytree": 0.7,
+    "reg_alpha": 0.1,
+    "reg_lambda": 1.0,
+    "random_state": 42,
+    "n_jobs": -1,
+    "verbose": -1,
+}
+
+BEST_XGB_PARAMS: dict[str, Any] = {
+    "n_estimators": 1500,
+    "learning_rate": 0.025,
+    "max_depth": 10,
+    "min_child_weight": 5,
+    "subsample": 0.8,
+    "colsample_bytree": 0.75,
+    "reg_alpha": 0.1,
+    "reg_lambda": 2.0,
+    "tree_method": "hist",
+    "eval_metric": "rmse",
+    "random_state": 42,
+    "n_jobs": -1,
+}
+
+BEST_CAT_PARAMS: dict[str, Any] = {
+    "iterations": 2000,
+    "learning_rate": 0.04,
+    "depth": 8,
+    "loss_function": "RMSE",
+    "random_seed": 42,
+    "verbose": False,
 }
 
 
 def _build_training_matrices(
     raw_train_path: str,
-    raw_test_path: str,
-) -> tuple[pd.DataFrame, pd.Series, dict[str, Any]]:
-    """Build the 106-feature training matrix, log1p target, and preprocessing artifacts."""
+) -> tuple[pd.DataFrame, np.ndarray, dict[str, Any]]:
+    """Build the 124-feature training matrix, log1p target, and preprocessing artifacts."""
     train_raw = pd.read_csv(raw_train_path, low_memory=False)
-    test_raw = pd.read_csv(raw_test_path, low_memory=False)
+    y = np.log1p(train_raw["TargetValue"].values)
 
-    # 1. Exact median manufacture year (after replacing 1001 -> NaN)
-    train_years = pd.to_numeric(train_raw["ManufactureYear"], errors="coerce").replace(1001, np.nan)
-    median_year = float(train_years.median())
-
-    # 2. Clean & engineer domain features
-    train_df = engineer_domain_features(train_raw, median_year=median_year)
-    test_df = engineer_domain_features(test_raw, median_year=median_year)
-
-    # 3. Drop >90% missing columns determined on train
-    missing_pct = train_df.isnull().mean() * 100
-    drop_cols = [c for c in missing_pct[missing_pct > 90].index.tolist() if c != "TargetValue"]
+    # 1. Determine >90% missing columns on raw train
+    missing_pct = train_raw.drop(columns=["TargetValue", "TransactionID"], errors="ignore").isnull().mean() * 100
+    drop_cols = missing_pct[missing_pct > 90].index.tolist()
     if not drop_cols:
         drop_cols = list(DROP_MISSING_COLS)
-    train_df.drop(columns=drop_cols, inplace=True, errors="ignore")
-    test_df.drop(columns=drop_cols, inplace=True, errors="ignore")
 
-    # 4. Frequency encoding maps
+    # 2. Base cleaning & sentinel flags
+    train_df = prepare_base_features(train_raw, drop_cols=drop_cols)
+
+    # 3. Missingness indicator columns before imputation
+    miss_cols = [col for col in train_df.columns if train_df[col].isnull().sum() > 0]
+    for col in miss_cols:
+        train_df[f"{col}_MISS"] = train_df[col].isnull().astype(int)
+
+    # 4. Temporal stats, hours clipping & Spec_BaseClass group medians
+    train_dates = pd.to_datetime(train_df["TransactionDate"], errors="coerce")
+    min_date = train_dates.min()
+    hours_cap = float(train_df["OperationalHoursMeter"].quantile(0.995))
+
+    # Compute group medians on clipped hours and valid years
+    tmp_hours = train_df["OperationalHoursMeter"].clip(lower=0, upper=hours_cap)
+    tmp_years = train_df["ManufactureYear"]
+    group_medians: dict[str, dict[Any, float]] = {
+        "ManufactureYear": tmp_years.groupby(train_df["Spec_BaseClass"]).median().dropna().to_dict(),
+        "OperationalHoursMeter": tmp_hours.groupby(train_df["Spec_BaseClass"]).median().dropna().to_dict(),
+    }
+    global_medians: dict[str, float] = {
+        "ManufactureYear": float(tmp_years.median()),
+        "OperationalHoursMeter": float(tmp_hours.median()),
+    }
+
+    # Temporary pass to compute MachineAge & OperationalHoursMeter for base-class relative medians
+    tmp_years_filled = tmp_years.fillna(train_df["Spec_BaseClass"].map(group_medians["ManufactureYear"])).fillna(
+        global_medians["ManufactureYear"]
+    )
+    tmp_hours_filled = tmp_hours.fillna(train_df["Spec_BaseClass"].map(group_medians["OperationalHoursMeter"])).fillna(
+        global_medians["OperationalHoursMeter"]
+    )
+    tmp_age = (train_dates.dt.year - tmp_years_filled).clip(0, 60)
+
+    base_age_med = tmp_age.groupby(train_df["Spec_BaseClass"]).median().dropna().to_dict()
+    global_age_med = float(tmp_age.median())
+    base_hrs_med = tmp_hours_filled.groupby(train_df["Spec_BaseClass"]).median().dropna().to_dict()
+    global_hrs_med = float(tmp_hours_filled.median())
+
+    train_df = add_temporal_and_domain_features(
+        train_df,
+        min_date=min_date,
+        hours_cap=hours_cap,
+        group_medians=group_medians,
+        global_medians=global_medians,
+        base_age_med=base_age_med,
+        global_age_med=global_age_med,
+        base_hrs_med=base_hrs_med,
+        global_hrs_med=global_hrs_med,
+    )
+
+    # 5. Frequency encoding maps
     freq_maps: dict[str, dict[Any, int]] = {}
     for col in FREQ_COLS:
         if col in train_df.columns:
             fmap = train_df[col].value_counts().to_dict()
             freq_maps[col] = fmap
-            train_df[f"{col}_FREQ"] = train_df[col].map(fmap)
-            test_df[f"{col}_FREQ"] = test_df[col].map(fmap).fillna(0)
+            train_df[f"{col}_FREQ"] = train_df[col].map(fmap).fillna(0)
 
-    # 5. 5-Fold OOF Target Encoding on train + full group means for inference
-    global_target_mean = float(train_df["TargetValue"].mean())
+    # 6. Leak-free train-only integer category mapping
+    cat_cols = train_df.select_dtypes(include=["object", "string"]).columns.tolist()
+    cat_mappings: dict[str, dict[str, int]] = {}
+    for col in cat_cols:
+        train_df[col] = train_df[col].fillna("Missing").astype(str)
+        unique_vals = train_df[col].unique()
+        mapping = {str(val): int(idx) for idx, val in enumerate(unique_vals)}
+        cat_mappings[col] = mapping
+        train_df[col] = train_df[col].map(mapping).fillna(-1).astype(int)
+
+    # 7. Smoothed Bayesian log-target encoding (5-fold OOF for train, full smoothed map for inference)
+    smooth = 10.0
+    global_target_mean = float(np.mean(y))
+    te_cols = [col for col in TARGET_ENCODE_COLS if col in train_df.columns]
     te_maps: dict[str, dict[Any, float]] = {}
     kf = KFold(n_splits=5, shuffle=True, random_state=42)
-    for col in TARGET_ENCODE_COLS:
-        if col in train_df.columns:
-            oof_te = pd.Series(index=train_df.index, dtype=float)
-            for tr_idx, val_idx in kf.split(train_df):
-                fold_means = train_df.iloc[tr_idx].groupby(col)["TargetValue"].mean()
-                oof_te.iloc[val_idx] = train_df.iloc[val_idx][col].map(fold_means)
-            train_df[f"{col}_TE"] = oof_te.fillna(global_target_mean)
+    y_series = pd.Series(y, index=train_df.index)
 
-            full_tmap = train_df.groupby(col)["TargetValue"].mean().to_dict()
-            te_maps[col] = full_tmap
-            test_df[f"{col}_TE"] = test_df[col].map(full_tmap).fillna(global_target_mean)
+    for col in te_cols:
+        oof_te = pd.Series(global_target_mean, index=train_df.index, dtype=float)
+        for tr_idx, va_idx in kf.split(train_df):
+            sub_x = train_df.iloc[tr_idx][col]
+            sub_y = y_series.iloc[tr_idx]
+            stats_df = pd.DataFrame({"col": sub_x, "y": sub_y}).groupby("col")["y"].agg(["count", "mean"])
+            smoothed = (stats_df["count"] * stats_df["mean"] + smooth * global_target_mean) / (
+                stats_df["count"] + smooth
+            )
+            oof_te.iloc[va_idx] = train_df.iloc[va_idx][col].map(smoothed).fillna(global_target_mean)
 
-    train_df.drop(columns=TARGET_ENCODE_COLS, inplace=True, errors="ignore")
-    test_df.drop(columns=TARGET_ENCODE_COLS, inplace=True, errors="ignore")
+        train_df[f"{col}_TE"] = oof_te.values
 
-    y = np.log1p(train_df["TargetValue"])
-    X = train_df.drop(columns=["TargetValue"])
+        full_stats = pd.DataFrame({"col": train_df[col], "y": y_series}).groupby("col")["y"].agg(["count", "mean"])
+        full_smoothed = (full_stats["count"] * full_stats["mean"] + smooth * global_target_mean) / (
+            full_stats["count"] + smooth
+        )
+        te_maps[col] = full_smoothed.to_dict()
 
-    # 6. Missing indicator columns
-    miss_cols: list[str] = []
-    for col in list(X.columns):
-        if X[col].isnull().sum() > 0:
-            miss_cols.append(col)
-            X[f"{col}_MISS"] = X[col].isnull().astype(int)
-            test_df[f"{col}_MISS"] = test_df[col].isnull().astype(int)
-
-    # 7. Numerical medians
-    num_cols = X.select_dtypes(include=["int64", "float64", "int32", "float32"]).columns
-    num_medians: dict[str, float] = {}
-    for col in num_cols:
-        med = float(X[col].median())
-        num_medians[col] = med
-        X[col] = X[col].fillna(med)
-        if col in test_df.columns:
-            test_df[col] = test_df[col].fillna(med)
-
-    # 8. Categorical label encodings & UI dropdown choices
-    cat_cols = X.select_dtypes(include="object").columns
-    le_mappings: dict[str, dict[str, int]] = {}
-    for col in cat_cols:
-        X[col] = X[col].fillna("Missing").astype(str)
-        if col in test_df.columns:
-            test_df[col] = test_df[col].fillna("Missing").astype(str)
-            combined = pd.concat([X[col], test_df[col]], axis=0)
-        else:
-            combined = X[col]
-        le = LabelEncoder()
-        le.fit(combined)
-        X[col] = le.transform(X[col])
-        le_mappings[col] = {str(cls): int(idx) for idx, cls in enumerate(le.classes_)}
-
+    # 8. UI dropdown choices from raw training data
     ui_choices: dict[str, list[Any]] = {}
     for col in [
         "Spec_BaseClass",
@@ -213,18 +216,24 @@ def _build_training_matrices(
     )
 
     artifacts = {
-        "median_year": median_year,
         "drop_cols": drop_cols,
+        "miss_cols": miss_cols,
+        "min_date": min_date.isoformat(),
+        "hours_cap": hours_cap,
+        "group_medians": group_medians,
+        "global_medians": global_medians,
+        "base_age_med": base_age_med,
+        "global_age_med": global_age_med,
+        "base_hrs_med": base_hrs_med,
+        "global_hrs_med": global_hrs_med,
         "freq_maps": freq_maps,
+        "cat_mappings": cat_mappings,
         "te_maps": te_maps,
         "global_target_mean": global_target_mean,
-        "miss_cols": miss_cols,
-        "num_medians": num_medians,
-        "le_mappings": le_mappings,
-        "feature_columns": list(X.columns),
+        "feature_columns": list(train_df.columns),
         "ui_choices": ui_choices,
     }
-    return X, y, artifacts
+    return train_df, y, artifacts
 
 
 def _save_bundle(
@@ -232,6 +241,7 @@ def _save_bundle(
     artifacts: dict[str, Any],
     best_lgbm: Any,
     best_xgb: Any | None,
+    best_cat: Any | None = None,
 ) -> pathlib.Path:
     """Write compressed joblib artifacts and print resulting file sizes."""
     out_path.mkdir(parents=True, exist_ok=True)
@@ -243,36 +253,28 @@ def _save_bundle(
         joblib.dump(best_xgb, out_path / "best_xgb.joblib", compress=3)
         files.append("best_xgb.joblib")
 
+    if best_cat is not None:
+        joblib.dump(best_cat, out_path / "best_cat.joblib", compress=3)
+        files.append("best_cat.joblib")
+
     for fname in files:
         size_mb = (out_path / fname).stat().st_size / (1024 * 1024)
         print(f"Saved {fname}: {size_mb:.2f} MB")
     return out_path
 
 
-def export_deployment_artifacts(
-    raw_train_path: str,
-    raw_test_path: str,
-    best_lgbm: Any,
-    best_xgb: Any | None = None,
-    output_dir: str = "artifacts",
-) -> pathlib.Path:
-    """Export already-trained models alongside deterministic preprocessing maps."""
-    _, _, artifacts = _build_training_matrices(raw_train_path, raw_test_path)
-    return _save_bundle(pathlib.Path(output_dir), artifacts, best_lgbm, best_xgb)
-
-
 def quick_train_and_export(
     raw_train_path: str,
-    raw_test_path: str,
     output_dir: str = "artifacts",
     train_xgb: bool = True,
+    train_cat: bool = True,
     use_gpu_for_xgb: bool = False,
 ) -> pathlib.Path:
-    """Fit best LightGBM and XGBoost once using tuned hyperparameters (skips RandomizedSearchCV)."""
+    """Fit LightGBM, XGBoost, and CatBoost using tuned hyperparameters from the updated notebook."""
     from lightgbm import LGBMRegressor
     from xgboost import XGBRegressor
 
-    X, y, artifacts = _build_training_matrices(raw_train_path, raw_test_path)
+    X, y, artifacts = _build_training_matrices(raw_train_path)
     print(f"Training matrix ready: {X.shape}")
 
     best_lgbm = LGBMRegressor(**BEST_LGBM_PARAMS)
@@ -288,4 +290,23 @@ def quick_train_and_export(
         best_xgb.fit(X, y)
         print("XGBoost fit complete.")
 
-    return _save_bundle(pathlib.Path(output_dir), artifacts, best_lgbm, best_xgb)
+    best_cat = None
+    if train_cat:
+        try:
+            from catboost import CatBoostRegressor
+
+            best_cat = CatBoostRegressor(**BEST_CAT_PARAMS)
+            best_cat.fit(X, y)
+            print("CatBoost fit complete.")
+        except ImportError:
+            print("CatBoost not installed; skipping CatBoost fit.")
+
+    return _save_bundle(pathlib.Path(output_dir), artifacts, best_lgbm, best_xgb, best_cat)
+
+
+if __name__ == "__main__":
+    root = pathlib.Path(__file__).resolve().parent.parent
+    quick_train_and_export(
+        raw_train_path=str(root / "data" / "train.csv"),
+        output_dir=str(pathlib.Path(__file__).resolve().parent / "artifacts"),
+    )

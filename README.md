@@ -3,14 +3,14 @@
 [![Live App](https://img.shields.io/badge/Live%20App-Streamlit%20Cloud-FF4B4B?logo=streamlit&logoColor=white)](https://heavy-equipment-price.streamlit.app/)
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-Shubham%20Yadav-0A66C2?logo=linkedin&logoColor=white)](https://www.linkedin.com/in/shubham-yadav-402483345/)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](#tech-stack)
-[![LightGBM](https://img.shields.io/badge/Best%20RMSLE-0.197855%20(LightGBM)-059669)](#model-training-tuning--validation-results)
+[![Ensemble](https://img.shields.io/badge/Best%20OOF%20RMSLE-0.195481%20(Ensemble)-059669)](#model-training-tuning--validation-results)
 
 An end-to-end tabular machine learning pipeline and production **Streamlit** web application for predicting secondary-market auction selling prices of heavy industrial equipment, built as part of the **Machine Learning Project (MLP)** at **IIT Madras BS Degree Program**.
 
 ### Quick Links
 - **Live Web App:** [heavy-equipment-price.streamlit.app](https://heavy-equipment-price.streamlit.app/)
 - **Project Report (6-Page PDF):** [`report/24f1002802-report-2026t2.pdf`](report/24f1002802-report-2026t2.pdf)
-- **Training Notebook:** [`notebook/24f1002802-notebook-2026t2.ipynb`](notebook/24f1002802-notebook-2026t2.ipynb)
+- **Training Notebook:** [`24f1002802-notebook-2026t2(updated).ipynb`](24f1002802-notebook-2026t2(updated).ipynb)
 - **Deployment Folder:** [`deployment/`](deployment/)
 
 ---
@@ -43,11 +43,12 @@ By transforming the training target as $y = \log(1 + \text{TargetValue})$ (`np.l
 ```text
 Raw Kaggle CSVs (138,701 x 50)
    │
-   ├──► 1. EDA & Data Cleaning ──► Fix ManufactureYear=1001, impute meters, drop >90% missing cols
-   ├──► 2. Feature Engineering ──► 24 domain features (calendar, cyclic, age, usage, interactions)
-   ├──► 3. Encoding & Flags    ──► 11 _FREQ + 17 5-fold _TE + _MISS flags + LabelEncoder (106 cols)
-   ├──► 4. Model Tuning        ──► RandomizedSearchCV (LightGBM & XGBoost) vs Random Forest
-   ├──► 5. Final Ensemble      ──► 70% LightGBM + 30% XGBoost (retrained on full 138,701 rows)
+   ├──► 1. EDA & Data Cleaning ──► Drop TransactionID & >90% missing cols, _MISS/_IS_1001/_IS_ZERO flags,
+   │                               99.5th-pct hours clipping, Spec_BaseClass group-median imputation
+   ├──► 2. Feature Engineering ──► Temporal + DaysSinceStart, domain & relative group features
+   ├──► 3. Leak-Free Encoding  ──► 12 _FREQ + train-only mapping + 5-fold smoothed log-TE (124 cols)
+   ├──► 4. 5-Fold CV Models    ──► LightGBM, XGBoost, CatBoost vs Random Forest (early stopping)
+   ├──► 5. Final Ensemble      ──► 35% LightGBM + 45% XGBoost + 20% CatBoost (OOF RMSLE: 0.195481)
    └──► 6. Cloud Deployment    ──► Compressed .joblib artifacts ──► Streamlit Community Cloud
 ```
 
@@ -58,43 +59,45 @@ Raw Kaggle CSVs (138,701 x 50)
 - **Dataset Dimensions:** `train.csv` (`138,701` rows × `50` columns, `0` duplicate rows) and `test.csv` (`15,000` rows × `49` columns).
 - **Target Distribution (`TargetValue`):** Ranges from **`$7,500`** to **`$142,000`** (mean **`$41,521.87`**, median **`$35,000.00`**).
 - **Key Cleaning Steps:**
-  - Parsed `TransactionDate` into datetime.
-  - Identified **`14,719` anomalous `ManufactureYear == 1001`** sentinel records (`10.61%` of data) and imputed them with the valid training median (`1998`).
-  - Filled missing `OperationalHoursMeter` values (`40.84%` missing) with `0`, preserving zero as a valid reading for new or unmetered equipment.
+  - Dropped `TransactionID` from model features to eliminate monotonic ID leakage.
+  - Created pre-imputation sentinel and missingness flags (`ManufactureYear_IS_1001`, `OperationalHoursMeter_IS_ZERO`, and `_MISS` indicators) before imputation so `OperationalHoursMeter` missingness (`40.84%`) is preserved.
+  - Identified **`14,719` anomalous `ManufactureYear == 1001`** sentinel records (`10.61%` of data) and replaced them with `NaN` prior to `Spec_BaseClass` group-median imputation.
+  - Clipped extreme `OperationalHoursMeter` outliers at the `99.5th` percentile of `train` and imputed missing values using `Spec_BaseClass` group medians (with global median fallback).
   - Pruned columns exceeding `90%` missingness: `col19` (`99.95%`), `col18` (`99.95%`), `col5` (`92.52%`), and `col4` (`92.52%`).
 
 ---
 
-## 4. Feature Engineering & Encoding (`50` → `106` Features)
+## 4. Feature Engineering & Encoding (`50` → `124` Features)
 
 | Stage | Features Created | Details |
 | :--- | :---: | :--- |
-| **Calendar & Cyclic Time** | `9` | `SaleYear`, `SaleMonth`, `SaleQuarter`, `SaleWeek`, `SaleDay`, `SaleDayOfWeek`, `SaleDayOfYear`, `SaleMonthSin`, `SaleMonthCos` |
-| **Equipment Age** | `5` | `MachineAge` (clipped `0–100`), `MachineAgeSquared`, `MachineAgeCube`, `AgeLog`, `IsOldMachine` (`>= 20` yrs) |
-| **Meter Utilization** | `4` | `HoursLog`, `HoursSquared`, `HoursPerYear`, `HoursPerMonth` |
-| **Cross-Interactions** | `6` | `AgeHours`, `AgeHoursLog`, `AgeHoursSqrt`, `YearAgeInteraction`, `MonthAgeInteraction`, `QuarterAgeInteraction` |
-| **Frequency Encoding** | `11` | `_FREQ` counts on 11 high-cardinality categorical/ID columns (`0` for unseen test categories) |
-| **5-Fold Target Encoding** | `17` | Out-of-fold `_TE` (`KFold(n_splits=5, shuffle=True, random_state=42)`) across 17 columns; raw columns dropped afterward |
-| **Missingness Indicators** | `27` | Binary `_MISS` flags added prior to median / `'Missing'` imputation & `LabelEncoder` |
+| **Calendar, Cyclic & Trend** | `8` | `SaleYear`, `SaleMonth`, `SaleQuarter`, `SaleDayOfWeek`, `SaleDayOfYear`, `SaleMonthSin`, `SaleMonthCos`, `DaysSinceStart` |
+| **Equipment Age & Usage** | `6` | `MachineAge` (clipped `0–60`), `AgeLog`, `IsOldMachine` (`>= 20` yrs), `HoursLog`, `HoursPerYear`, `AgeHoursLog` |
+| **Relative Group Benchmarks** | `4` | `BaseClass_Median_Age`, `Age_Diff_From_Base`, `BaseClass_Median_Hours`, `Hours_Ratio_To_Base` |
+| **Sentinel & Missing Flags** | `29` | `ManufactureYear_IS_1001`, `OperationalHoursMeter_IS_ZERO`, plus `27` `_MISS` binary indicators |
+| **Frequency Encoding** | `12` | `_FREQ` counts on 12 categorical/ID columns (`0` for unseen test categories) |
+| **Train-Only Category Mapping** | `—` | Leak-free integer mapping fit strictly on `train` (`-1` for unseen categories); raw columns retained |
+| **Smoothed Log-Target Encoding** | `17` | 5-fold OOF Bayesian smoothed (`smooth=10`) `_TE` in `log1p(TargetValue)` space across 17 columns |
 
-Final validated matrices: `X = (138701, 106)` and `test = (15000, 106)` with **`0` missing values** and **`0` object columns**.
+Final validated matrices: **`124` features** with leak-free train-only encodings and smoothed log-target encoding computed strictly inside each CV fold.
 
 ---
 
 ## 5. Model Training, Tuning & Validation Results
 
-Models were benchmarked on an **85:15 train-validation split** (`random_state=42`), with hyperparameter search performed via `RandomizedSearchCV(n_iter=25, cv=3, scoring='neg_root_mean_squared_error')`:
+Models were evaluated using **5-Fold Cross-Validation** (`KFold(n_splits=5, shuffle=True, random_state=42)`) with early stopping (`100` rounds) and nested out-of-fold smoothed log-target encoding:
 
-| Rank | Model | Best Configuration | Validation RMSLE | Improvement vs Baseline |
+| Rank | Model | Key Configuration | 5-Fold OOF RMSLE | Improvement vs Baseline |
 | :---: | :--- | :--- | :---: | :---: |
-| **1** | **LightGBM** | `n_estimators=3000`, `num_leaves=511`, `learning_rate=0.02`, `subsample=0.8`, `colsample_bytree=0.7`, `min_child_samples=20` | **0.197855** | **-9.51%** |
-| **2** | **XGBoost** | `n_estimators=3000`, `max_depth=12`, `learning_rate=0.01`, `subsample=0.8`, `colsample_bytree=0.8`, `min_child_weight=7`, `reg_alpha=0.1`, `reg_lambda=2` | **0.198986** | **-8.99%** |
-| **3** | **Random Forest** | `n_estimators=500`, `max_depth=20`, `min_samples_leaf=5` | `0.218649` | Baseline |
+| **1** | **Weighted Ensemble** | `0.35 * LightGBM + 0.45 * XGBoost + 0.20 * CatBoost` | **0.195481** | **-10.79%** |
+| **2** | **LightGBM** | `n_estimators=4000` (early stop), `num_leaves=255`, `learning_rate=0.025`, `subsample=0.8`, `colsample_bytree=0.7`, `reg_alpha=0.1`, `reg_lambda=1.0` | **0.196875** | **-10.15%** |
+| **3** | **XGBoost** | `n_estimators=4000` (early stop), `max_depth=10`, `learning_rate=0.025`, `subsample=0.8`, `colsample_bytree=0.75`, `min_child_weight=5`, `reg_lambda=2.0` | **0.196892** | **-10.15%** |
+| **4** | **CatBoost** | `iterations=4000` (early stop), `depth=8`, `learning_rate=0.04`, `loss_function='RMSE'` | **0.202041** | **-7.80%** |
+| **5** | **Random Forest** | `n_estimators=200`, `max_depth=18`, `min_samples_leaf=5`, `max_samples=0.7` | `0.219127` | Baseline |
 
-### Final Full-Data Ensemble & Top Feature Drivers
-- Both `best_lgbm` and `best_xgb` were retrained on the full `138,701`-row dataset and blended in log-space:
-  `pred_log = 0.70 * lgb_pred + 0.30 * xgb_pred` → `TargetValue = np.expm1(pred_log)`.
-- **Top LightGBM Feature Importances:** `RegionCode_TE` (#1), `TransactionID` (#2), `SaleDay` (#3), `ProductConfigID_TE` (#4), `Spec_BaseClass_TE` (#5), `ProductConfigID_FREQ` (#6), `FunctionalClassification_TE` (#7), and `YearAgeInteraction` (#8).
+### Final Ensemble
+- Out-of-fold grid search selected **`0.35 * LightGBM + 0.45 * XGBoost + 0.20 * CatBoost`** in log-space, achieving **0.195481 OOF RMSLE**:
+  `pred_log = 0.35 * lgb_pred + 0.45 * xgb_pred + 0.20 * cat_pred` → `TargetValue = np.clip(np.expm1(pred_log), 0, None)`.
 
 ---
 
@@ -109,10 +112,11 @@ The trained pipeline is deployed on **Streamlit Community Cloud** at **[heavy-eq
 - **Model Performance Tab:** Displays validation RMSLE benchmarks and live LightGBM Top-10 feature importances.
 
 ### Artifact Export Pipeline (`deployment/export_artifacts.py`)
-`export_artifacts.py` reproduces the deterministic preprocessing maps (`freq_maps`, `te_maps`, `num_medians`, `le_mappings`, `ui_choices`) and saves compressed artifacts (`compress=3`) into `deployment/artifacts/`:
-- `best_lgbm.joblib` (~51.7 MiB)
-- `best_xgb.joblib` (~98.6 MiB)
-- `preprocessing_artifacts.joblib` (~0.56 MiB)
+`export_artifacts.py` reproduces the deterministic preprocessing maps (`freq_maps`, `cat_mappings`, `te_maps`, `group_medians`, `base_age_med`, `base_hrs_med`, `ui_choices`) and saves compressed artifacts (`compress=3`) into `deployment/artifacts/`:
+- `best_lgbm.joblib` (~12.64 MB)
+- `best_xgb.joblib` (~21.52 MB)
+- `best_cat.joblib` (~3.06 MB)
+- `preprocessing_artifacts.joblib` (~0.71 MB)
 
 ---
 
@@ -144,7 +148,7 @@ MLP_Project_T22026/
 ## 8. Tech Stack & Local Execution
 
 ### Tech Stack
-`Python 3.12` • `Pandas` • `NumPy` • `Scikit-learn` • `LightGBM` • `XGBoost` • `Joblib` • `Matplotlib` • `Seaborn` • `Streamlit`
+`Python 3.12` • `Pandas` • `NumPy` • `Scikit-learn` • `LightGBM` • `XGBoost` • `CatBoost` • `Joblib` • `Matplotlib` • `Seaborn` • `Streamlit`
 
 ### Run Locally
 ```bash

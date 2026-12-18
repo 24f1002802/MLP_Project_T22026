@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import datetime
+import io
 import json
 import os
 import pathlib
@@ -23,6 +25,7 @@ ARTIFACT_FILES = {
     "preprocessing": "preprocessing_artifacts.joblib",
     "lgbm": "best_lgbm.joblib",
     "xgb": "best_xgb.joblib",
+    "cat": "best_cat.joblib",
 }
 
 CATEGORY_LABELS: dict[str, tuple[str, str]] = {
@@ -58,8 +61,14 @@ FALLBACK_USD_RATES: dict[str, float] = {
 
 VALIDATION_BENCHMARKS = pd.DataFrame(
     {
-        "Model": ["LightGBM (Tuned)", "XGBoost (Tuned)", "Random Forest"],
-        "Validation RMSLE": [0.197855, 0.198986, 0.218649],
+        "Model": [
+            "Weighted Ensemble (35% LGBM + 45% XGB + 20% CatBoost)",
+            "LightGBM (5-Fold OOF)",
+            "XGBoost (5-Fold OOF)",
+            "CatBoost (5-Fold OOF)",
+            "Random Forest (5-Fold OOF)",
+        ],
+        "OOF RMSLE": [0.195481, 0.196875, 0.196892, 0.202041, 0.219127],
     }
 )
 
@@ -97,19 +106,21 @@ def _resolve_artifact_path(filename: str) -> pathlib.Path | None:
 
 
 @st.cache_resource(show_spinner="Loading prediction models...")
-def load_models_and_artifacts() -> tuple[dict[str, Any] | None, Any | None, Any | None]:
-    """Load preprocessing artifacts, LightGBM model, and XGBoost model once per session."""
+def load_models_and_artifacts() -> tuple[dict[str, Any] | None, Any | None, Any | None, Any | None]:
+    """Load preprocessing artifacts, LightGBM, XGBoost, and CatBoost models once per session."""
     prep_path = _resolve_artifact_path(ARTIFACT_FILES["preprocessing"])
     if prep_path is None:
-        return None, None, None
+        return None, None, None, None
 
     artifacts = joblib.load(prep_path)
     lgbm_path = _resolve_artifact_path(ARTIFACT_FILES["lgbm"])
     xgb_path = _resolve_artifact_path(ARTIFACT_FILES["xgb"])
+    cat_path = _resolve_artifact_path(ARTIFACT_FILES["cat"])
 
     lgbm_model = joblib.load(lgbm_path) if lgbm_path is not None else None
     xgb_model = joblib.load(xgb_path) if xgb_path is not None else None
-    return artifacts, lgbm_model, xgb_model
+    cat_model = joblib.load(cat_path) if cat_path is not None else None
+    return artifacts, lgbm_model, xgb_model, cat_model
 
 
 def _default_choice(ui_choices: dict[str, list[Any]], col: str, fallback: Any) -> Any:
@@ -150,6 +161,80 @@ def fetch_live_usd_rates() -> tuple[dict[str, float], str, bool]:
     return dict(FALLBACK_USD_RATES), "Offline fallback estimate", False
 
 
+DELIMITER_OPTIONS: dict[str, str | None] = {
+    "Auto-detect": None,
+    "Comma (,)": ",",
+    "Semicolon (;)": ";",
+    "Tab (\\t)": "\t",
+    "Colon (:)": ":",
+    "Pipe (|)": "|",
+    "Dot (.)": ".",
+    "Custom...": "CUSTOM",
+}
+
+
+COLUMN_ALIASES: dict[str, list[str]] = {
+    "ManufactureYear": ["manufactureyear", "year", "yearmade", "mfgyear", "modelyear", "prodyear", "manufacturingyear"],
+    "OperationalHoursMeter": ["operationalhoursmeter", "hours", "hour", "meter", "meterhours", "operatinghours", "machinehours", "machinehourscurrentmeter", "usagehours", "operationalhours"],
+    "TransactionDate": ["transactiondate", "date", "saledate", "auctiondate"],
+    "Spec_BaseClass": ["specbaseclass", "baseclass", "model", "modelseries", "fibasemodel"],
+    "InventoryGroupCategory": ["inventorygroupcategory", "category", "cat", "productgroup", "equipmentcategory", "groupcode"],
+    "InventoryGroupDescription": ["inventorygroupdescription", "categorydesc", "productgroupdesc", "equipmenttype", "description"],
+    "RegionCode": ["regioncode", "region", "state", "usstate", "location", "saleregion"],
+    "TransactionID": ["transactionid", "id", "salesid", "txid"],
+}
+
+
+def _auto_map_columns(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, str]]:
+    """Auto-detect and rename common column aliases to the expected model schema."""
+    norm_to_orig = {re_norm: col for col in df.columns for re_norm in ["".join(ch for ch in str(col).lower() if ch.isalnum())]}
+    rename_map: dict[str, str] = {}
+    for target, aliases in COLUMN_ALIASES.items():
+        if target in df.columns:
+            continue
+        for alias in aliases:
+            if alias in norm_to_orig and norm_to_orig[alias] not in rename_map:
+                rename_map[norm_to_orig[alias]] = target
+                break
+    return (df.rename(columns=rename_map) if rename_map else df), rename_map
+
+
+def _detect_delimiter(sample_text: str) -> str:
+    """Detect the most likely delimiter from common table separators without breaking decimals."""
+    first_line = sample_text.splitlines()[0] if sample_text.splitlines() else ""
+    candidates = [",", ";", "\t", "|", ":"]
+    try:
+        dialect = csv.Sniffer().sniff(sample_text, delimiters="".join(candidates))
+        if dialect.delimiter in candidates:
+            return dialect.delimiter
+    except csv.Error:
+        pass
+    counts = {sep: first_line.count(sep) for sep in candidates}
+    best_sep = max(counts, key=counts.get)
+    return best_sep if counts[best_sep] > 0 else ","
+
+
+def _read_uploaded_table(uploaded: Any, sep_choice: str | None) -> tuple[pd.DataFrame, str]:
+    """Read an uploaded CSV/TSV file with auto-detected or user-chosen delimiter."""
+    raw_bytes = uploaded.getvalue()
+    text_sample = raw_bytes[:8192].decode("utf-8", errors="replace")
+    sep = _detect_delimiter(text_sample) if sep_choice is None else sep_choice
+    buf = io.BytesIO(raw_bytes)
+    try:
+        df = pd.read_csv(buf, sep=sep, low_memory=False)
+    except UnicodeDecodeError:
+        buf.seek(0)
+        df = pd.read_csv(buf, sep=sep, encoding="latin-1", low_memory=False)
+    return df, sep
+
+
+def _sanitize_csv_cell(val: Any) -> Any:
+    """Neutralize spreadsheet formula injection in string IDs before CSV export."""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{val}"
+    return val
+
+
 def _format_currency(amount_usd: float, code: str, symbol: str, rate: float) -> str:
     """Format a USD prediction into the chosen currency."""
     converted = amount_usd * rate
@@ -169,16 +254,39 @@ def main() -> None:
         layout="centered",
     )
 
-    st.title("🚜 Heavy Equipment Price Predictor")
-    st.write("Estimate heavy machinery auction selling prices using a tuned **LightGBM + XGBoost** ensemble.")
+    st.markdown(
+        """
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 0.5rem;">
+            <h1 style="margin: 0; padding: 0; font-size: clamp(1.35rem, 3.8vw, 2.4rem); font-weight: 700; line-height: 1.15;">
+                🚜 Heavy Equipment<br>Price Predictor
+            </h1>
+            <div style="flex-shrink: 0; border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 12px; padding: 10px 14px; font-size: 0.82rem; line-height: 1.5; text-align: left;">
+                <div style="font-weight: 700; font-size: 0.9rem;">Shubham Yadav</div>
+                <div style="opacity: 0.78; margin-bottom: 4px; white-space: nowrap;">IIT Madras &middot; BS Data Science</div>
+                <div style="white-space: nowrap;">
+                    <a href="https://github.com/24f1002802/MLP_Project_T22026" target="_blank" rel="noopener noreferrer" style="text-decoration: none; font-weight: 600;">GitHub &#8599;</a>
+                    &nbsp;&nbsp;
+                    <a href="https://www.linkedin.com/in/shubham-yadav-402483345/" target="_blank" rel="noopener noreferrer" style="text-decoration: none; font-weight: 600;">LinkedIn &#8599;</a>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.write(
+        "Estimate heavy machinery auction selling prices using a 5-fold validated "
+        "**LightGBM + XGBoost + CatBoost** ensemble."
+    )
 
-    artifacts, lgbm_model, xgb_model = load_models_and_artifacts()
-    models_ready = artifacts is not None and (lgbm_model is not None or xgb_model is not None)
+    artifacts, lgbm_model, xgb_model, cat_model = load_models_and_artifacts()
+    models_ready = artifacts is not None and (
+        lgbm_model is not None or xgb_model is not None or cat_model is not None
+    )
 
     if not models_ready:
         st.error(
             "Model files were not found in `deployment/artifacts/`. "
-            "Add `preprocessing_artifacts.joblib`, `best_lgbm.joblib`, and `best_xgb.joblib` to start predicting."
+            "Run `python deployment/export_artifacts.py` or add `preprocessing_artifacts.joblib` and model `.joblib` files."
         )
         st.stop()
 
@@ -295,10 +403,11 @@ def main() -> None:
                         key="util",
                     )
 
+                has_ensemble = sum(m is not None for m in (lgbm_model, xgb_model, cat_model)) >= 2
                 use_ensemble = st.checkbox(
-                    "Use 70% LightGBM + 30% XGBoost Ensemble",
-                    value=(lgbm_model is not None and xgb_model is not None),
-                    disabled=(lgbm_model is None or xgb_model is None),
+                    "Use 35% LightGBM + 45% XGBoost + 20% CatBoost Ensemble",
+                    value=has_ensemble,
+                    disabled=not has_ensemble,
                 )
 
             submitted = st.form_submit_button(
@@ -306,6 +415,12 @@ def main() -> None:
             )
 
         if submitted:
+            if transaction_date.year < int(manufacture_year):
+                st.warning(
+                    f"Sale Date ({transaction_date.year}) is earlier than Manufacture Year ({manufacture_year}); "
+                    "MachineAge has been clamped to 0."
+                )
+
             try:
                 cfg_val: Any = int(product_config_id)
             except ValueError:
@@ -314,8 +429,7 @@ def main() -> None:
             row = pd.DataFrame(
                 [
                     {
-                        "TransactionID": 9999999,
-                        "AssetID": 1001282,
+                        "AssetID": 0,
                         "ProductConfigID": cfg_val,
                         "DataOriginCode": _default_choice(ui_choices, "DataOriginCode", "ACH138"),
                         "VendorPartnerID": vendor_id,
@@ -341,20 +455,24 @@ def main() -> None:
             )
 
             active_xgb = xgb_model if use_ensemble else None
-            final_p, lgb_p, xgb_p = predict_prices(
+            active_cat = cat_model if use_ensemble else None
+            final_p, lgb_p, xgb_p, cat_p = predict_prices(
                 row,
                 artifacts=artifacts,
                 lgbm_model=lgbm_model,
                 xgb_model=active_xgb,
-                lgb_weight=0.70,
-                xgb_weight=0.30,
+                cat_model=active_cat,
+                lgb_weight=0.35,
+                xgb_weight=0.45,
+                cat_weight=0.20,
             )
 
-            machine_age = max(0, min(100, transaction_date.year - int(manufacture_year)))
+            machine_age = max(0, min(60, transaction_date.year - int(manufacture_year)))
+            model_preds = [p for p in (lgb_p, xgb_p, cat_p) if p is not None]
+            spread_usd = float(max(p[0] for p in model_preds) - min(p[0] for p in model_preds)) if len(model_preds) > 1 else None
             st.session_state["last_pred"] = {
                 "final_usd": float(final_p[0]),
-                "lgb_usd": float(lgb_p[0]) if lgb_p is not None else None,
-                "xgb_usd": float(xgb_p[0]) if xgb_p is not None else None,
+                "spread_usd": spread_usd,
                 "machine_age": machine_age,
                 "hours_meter": float(hours_meter),
             }
@@ -373,10 +491,8 @@ def main() -> None:
             m1, m2, m3 = st.columns(3)
             m1.metric("Machine Age", f"{lp['machine_age']} yrs")
             m2.metric("Usage Rate", f"{lp['hours_meter'] / (lp['machine_age'] + 1):,.0f} hrs/yr")
-            if lp["lgb_usd"] is not None and lp["xgb_usd"] is not None:
-                spread_str = _format_currency(
-                    abs(lp["lgb_usd"] - lp["xgb_usd"]), cur_code, cur_symbol, cur_rate
-                )
+            if lp.get("spread_usd") is not None:
+                spread_str = _format_currency(lp["spread_usd"], cur_code, cur_symbol, cur_rate)
                 m3.metric("Model Spread", spread_str)
             else:
                 m3.metric("Engine", "LightGBM")
@@ -403,48 +519,167 @@ def main() -> None:
             "Optional columns for even higher accuracy: `TransactionID`, `ProductConfigID`, "
             "`FunctionalClassification`, `VendorPartnerID`, `CabinType`, `DrivetrainType`, `UtilizationTier`."
         )
-        uploaded = st.file_uploader("Choose a CSV file", type=["csv"])
+        up_col1, up_col2 = st.columns([2, 1])
+        with up_col1:
+            uploaded = st.file_uploader("Choose a CSV / TSV file", type=["csv", "tsv", "txt"])
+        with up_col2:
+            sep_label = st.selectbox(
+                "Delimiter",
+                options=list(DELIMITER_OPTIONS.keys()),
+                index=0,
+                help="Auto-detects comma (,), semicolon (;), tab (\\t), colon (:), and pipe (|). Use Dot (.) or Custom... for others.",
+            )
+            custom_sep = ""
+            if DELIMITER_OPTIONS[sep_label] == "CUSTOM":
+                custom_sep = st.text_input("Custom delimiter", value="~", max_chars=5)
 
         if uploaded is not None:
-            raw_batch = pd.read_csv(uploaded, low_memory=False)
-            st.caption(f"Loaded {len(raw_batch):,} rows.")
-
-            if st.button("Predict All Rows", type="primary"):
-                with st.spinner("Running predictions..."):
-                    final_p, _, _ = predict_prices(
-                        raw_batch,
-                        artifacts=artifacts,
-                        lgbm_model=lgbm_model,
-                        xgb_model=xgb_model,
-                        lgb_weight=0.70,
-                        xgb_weight=0.30,
+            chosen_sep = custom_sep if DELIMITER_OPTIONS[sep_label] == "CUSTOM" else DELIMITER_OPTIONS[sep_label]
+            if DELIMITER_OPTIONS[sep_label] == "CUSTOM" and not chosen_sep:
+                st.error("Please enter a custom delimiter character (e.g. `~`, `^`, or space) to parse the file.")
+                raw_batch = None
+                used_sep = ","
+            else:
+                try:
+                    raw_batch, used_sep = _read_uploaded_table(uploaded, chosen_sep)
+                except Exception as exc:
+                    st.error(
+                        f"**Could not parse file with delimiter `{chosen_sep or 'auto'}`:** {exc}\n\n"
+                        "**Solution:** Select the matching delimiter from the **Delimiter** dropdown "
+                        "(or choose **Custom...** to enter separators like `~` or `^`), or re-save the file as standard comma-separated CSV (UTF-8)."
                     )
-                    tx_ids = (
-                        raw_batch["TransactionID"]
-                        if "TransactionID" in raw_batch.columns
-                        else pd.RangeIndex(1, len(raw_batch) + 1)
-                    )
-                    submission_df = pd.DataFrame({"TransactionID": tx_ids, "TargetValue": final_p})
-                    preview_df = submission_df.copy()
-                    if cur_code != "USD":
-                        preview_df[f"TargetValue_{cur_code}"] = final_p * cur_rate
+                    raw_batch = None
+                    used_sep = ","
 
-                c1, c2 = st.columns(2)
-                c1.metric("Rows Predicted", f"{len(submission_df):,}")
-                avg_str = _format_currency(float(submission_df["TargetValue"].mean()), cur_code, cur_symbol, cur_rate)
-                c2.metric(f"Average Price ({cur_code})", avg_str)
-                st.dataframe(preview_df.head(15), use_container_width=True, hide_index=True)
-                st.download_button(
-                    label="Download submission.csv (Kaggle 2-column format)",
-                    data=submission_df.to_csv(index=False).encode("utf-8"),
-                    file_name="submission.csv",
-                    mime="text/csv",
-                )
+            if raw_batch is not None:
+                if raw_batch.empty:
+                    st.warning("Uploaded file is empty.")
+                elif raw_batch.shape[1] == 1:
+                    st.error(
+                        f"**Only 1 column detected** (`{raw_batch.columns[0]}`), which usually means the file uses a "
+                        f"different delimiter than `{used_sep}`.\n\n"
+                        "**Solution:** Choose the correct separator in the **Delimiter** dropdown (or select **Custom...** "
+                        "and enter your delimiter such as `~`, `^`, or space), or re-export the file as comma-separated `.csv`."
+                    )
+                else:
+                    raw_batch, auto_mapped = _auto_map_columns(raw_batch)
+                    if auto_mapped:
+                        mapped_str = ", ".join(f"`{src}` → `{dst}`" for src, dst in auto_mapped.items())
+                        st.info(f"Auto-detected & mapped columns: {mapped_str}")
+
+                    recommended_list = min_cols_guide["Column Name"].tolist()
+                    recommended = set(recommended_list)
+                    pre_present = recommended.intersection(raw_batch.columns)
+
+                    with st.expander(
+                        "Map Columns Manually (for custom column names)",
+                        expanded=(len(pre_present) == 0),
+                    ):
+                        st.caption(
+                            "If your CSV uses different column names, match them to the expected fields below."
+                        )
+                        all_map_targets = recommended_list + ["TransactionID"]
+                        if st.button("Reset to Auto-Detected Columns", key="reset_col_map"):
+                            for target_col in all_map_targets:
+                                st.session_state[f"map_{target_col}"] = (
+                                    target_col if target_col in raw_batch.columns else "(Not mapped)"
+                                )
+                            st.rerun()
+
+                        col_choices = ["(Not mapped)"] + list(raw_batch.columns)
+                        manual_rename: dict[str, str] = {}
+                        duplicate_sources: list[str] = []
+                        m_cols = st.columns(2)
+                        for idx, target_col in enumerate(all_map_targets):
+                            default_idx = col_choices.index(target_col) if target_col in raw_batch.columns else 0
+                            with m_cols[idx % 2]:
+                                picked = st.selectbox(
+                                    target_col,
+                                    options=col_choices,
+                                    index=default_idx,
+                                    key=f"map_{target_col}",
+                                )
+                            if picked != "(Not mapped)" and picked != target_col:
+                                if picked in manual_rename:
+                                    duplicate_sources.append(picked)
+                                else:
+                                    manual_rename[picked] = target_col
+                        if duplicate_sources:
+                            st.warning(
+                                f"Column(s) {', '.join(f'`{c}`' for c in duplicate_sources)} selected multiple times; "
+                                "only the first mapping was applied."
+                            )
+                        if manual_rename:
+                            # Drop existing target names before renaming to prevent duplicate columns
+                            overwrite_targets = [
+                                dst for dst in manual_rename.values() if dst in raw_batch.columns and dst not in manual_rename
+                            ]
+                            if overwrite_targets:
+                                raw_batch = raw_batch.drop(columns=overwrite_targets)
+                            raw_batch = raw_batch.rename(columns=manual_rename)
+
+                    present = recommended.intersection(raw_batch.columns)
+                    missing_rec = [c for c in recommended_list if c not in present]
+                    sep_display = "\\t" if used_sep == "\t" else used_sep
+                    st.caption(
+                        f"Loaded {len(raw_batch):,} rows × {raw_batch.shape[1]} columns "
+                        f"({len(present)}/7 recommended columns matched, delimiter: `{sep_display}`)."
+                    )
+
+                    if not present:
+                        st.error(
+                            "**Incompatible or unmapped dataset (0/7 heavy-equipment columns matched).**\n\n"
+                            "This model predicts **heavy equipment selling prices** and cannot score unrelated datasets "
+                            "(e.g., customer or marketing tables) because all equipment features would fall back to constants.\n\n"
+                            "**Solution:** If this is equipment data with custom headers, map your columns in **Map Columns Manually** above; "
+                            "otherwise upload a heavy-equipment CSV."
+                        )
+                    else:
+                        if missing_rec:
+                            st.warning(
+                                f"Partial columns ({len(present)}/7 matched). Missing: {', '.join(f'`{c}`' for c in missing_rec)}. "
+                                "Missing fields will be auto-imputed (`Spec_BaseClass` medians / `'Missing'` flags)."
+                            )
+                        if st.button("Predict All Rows", type="primary"):
+                            with st.spinner("Running predictions..."):
+                                final_p, _, _, _ = predict_prices(
+                                    raw_batch,
+                                    artifacts=artifacts,
+                                    lgbm_model=lgbm_model,
+                                    xgb_model=xgb_model,
+                                    cat_model=cat_model,
+                                    lgb_weight=0.35,
+                                    xgb_weight=0.45,
+                                    cat_weight=0.20,
+                                )
+                                tx_ids = (
+                                    raw_batch["TransactionID"].map(_sanitize_csv_cell)
+                                    if "TransactionID" in raw_batch.columns
+                                    else pd.RangeIndex(1, len(raw_batch) + 1)
+                                )
+                                submission_df = pd.DataFrame({"TransactionID": tx_ids, "TargetValue": final_p})
+                                preview_df = submission_df.copy()
+                                if cur_code != "USD":
+                                    preview_df[f"TargetValue_{cur_code}"] = final_p * cur_rate
+
+                            c1, c2 = st.columns(2)
+                            c1.metric("Rows Predicted", f"{len(submission_df):,}")
+                            avg_str = _format_currency(
+                                float(submission_df["TargetValue"].mean()), cur_code, cur_symbol, cur_rate
+                            )
+                            c2.metric(f"Average Price ({cur_code})", avg_str)
+                            st.dataframe(preview_df.head(15), use_container_width=True, hide_index=True)
+                            st.download_button(
+                                label="Download submission.csv (Kaggle 2-column format)",
+                                data=submission_df.to_csv(index=False).encode("utf-8"),
+                                file_name="submission.csv",
+                                mime="text/csv",
+                            )
 
     with tab_perf:
-        st.write("Validation RMSLE on the 85:15 holdout split (lower is better):")
+        st.write("5-Fold Out-of-Fold (OOF) RMSLE across models (lower is better):")
         st.dataframe(VALIDATION_BENCHMARKS, use_container_width=True, hide_index=True)
-        st.bar_chart(VALIDATION_BENCHMARKS.set_index("Model")["Validation RMSLE"])
+        st.bar_chart(VALIDATION_BENCHMARKS.set_index("Model")["OOF RMSLE"])
 
         if lgbm_model is not None:
             st.write("Top 10 Most Important Features (LightGBM):")
