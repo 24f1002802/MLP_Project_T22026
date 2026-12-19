@@ -256,17 +256,22 @@ def main() -> None:
 
     st.markdown(
         """
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 0.5rem;">
-            <h1 style="margin: 0; padding: 0; font-size: clamp(1.35rem, 3.8vw, 2.4rem); font-weight: 700; line-height: 1.15;">
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 0.6rem;">
+            <h1 style="margin: 0; padding: 0; font-size: clamp(1.35rem, 3.8vw, 2.35rem); font-weight: 700; line-height: 1.15;">
                 🚜 Heavy Equipment<br>Price Predictor
             </h1>
-            <div style="flex-shrink: 0; border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 12px; padding: 10px 14px; font-size: 0.82rem; line-height: 1.5; text-align: left;">
-                <div style="font-weight: 700; font-size: 0.9rem;">Shubham Yadav</div>
-                <div style="opacity: 0.78; margin-bottom: 4px; white-space: nowrap;">IIT Madras &middot; BS Data Science</div>
-                <div style="white-space: nowrap;">
-                    <a href="https://github.com/24f1002802/MLP_Project_T22026" target="_blank" rel="noopener noreferrer" style="text-decoration: none; font-weight: 600;">GitHub &#8599;</a>
-                    &nbsp;&nbsp;
-                    <a href="https://www.linkedin.com/in/shubham-yadav-402483345/" target="_blank" rel="noopener noreferrer" style="text-decoration: none; font-weight: 600;">LinkedIn &#8599;</a>
+            <div style="flex-shrink: 0; border: 1px solid rgba(148, 163, 184, 0.4); border-radius: 12px; padding: 10px 14px; font-size: 0.82rem; line-height: 1.45; text-align: left; background: rgba(148, 163, 184, 0.06);">
+                <div style="font-weight: 700; font-size: 0.92rem;">Shubham Yadav</div>
+                <div style="opacity: 0.8; font-size: 0.78rem; margin-bottom: 6px; white-space: nowrap;">IIT Madras &middot; BS Data Science</div>
+                <div style="display: flex; gap: 8px; flex-wrap: nowrap;">
+                    <a href="https://github.com/24f1002802/MLP_Project_T22026" target="_blank" rel="noopener noreferrer"
+                       style="display: inline-block; padding: 2px 9px; border-radius: 6px; border: 1px solid rgba(59, 130, 246, 0.45); color: #2563eb; text-decoration: none; font-weight: 600; font-size: 0.78rem; white-space: nowrap;">
+                       GitHub &#8599;
+                    </a>
+                    <a href="https://www.linkedin.com/in/shubham-yadav-402483345/" target="_blank" rel="noopener noreferrer"
+                       style="display: inline-block; padding: 2px 9px; border-radius: 6px; border: 1px solid rgba(59, 130, 246, 0.45); color: #2563eb; text-decoration: none; font-weight: 600; font-size: 0.78rem; white-space: nowrap;">
+                       LinkedIn &#8599;
+                    </a>
                 </div>
             </div>
         </div>
@@ -311,11 +316,61 @@ def main() -> None:
             status_tag = "Live rate" if is_live_rate else "Estimated rate"
             st.caption(f"{status_tag}: **1 USD = {cur_rate:,.2f} {cur_code}** • Source: {rate_source}")
 
-    tab_predict, tab_batch, tab_perf = st.tabs(
-        ["Price Estimator", "Batch CSV Upload", "Model Performance"]
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stButton"] button {
+            border-radius: 9999px !important;
+            font-weight: 600 !important;
+            padding: 0.45rem 1rem !important;
+        }
+        div[data-testid="stButton"] button[kind="primary"] {
+            background-color: #2563eb !important;
+            border-color: #2563eb !important;
+            color: #ffffff !important;
+            box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
 
-    with tab_predict:
+    if "active_tab" not in st.session_state:
+        st.session_state["active_tab"] = "predict"
+
+    with st.container(border=True):
+        nav1, nav2, nav3 = st.columns([1, 1.35, 1])
+        with nav1:
+            if st.button(
+                "🚜 Price Estimator",
+                type="primary" if st.session_state["active_tab"] == "predict" else "secondary",
+                use_container_width=True,
+                key="nav_predict",
+            ):
+                st.session_state["active_tab"] = "predict"
+                st.rerun()
+        with nav2:
+            if st.button(
+                "📂 Batch CSV Upload & Analysis",
+                type="primary" if st.session_state["active_tab"] == "batch" else "secondary",
+                use_container_width=True,
+                key="nav_batch",
+            ):
+                st.session_state["active_tab"] = "batch"
+                st.rerun()
+        with nav3:
+            if st.button(
+                "📊 Model Performance",
+                type="primary" if st.session_state["active_tab"] == "perf" else "secondary",
+                use_container_width=True,
+                key="nav_perf",
+            ):
+                st.session_state["active_tab"] = "perf"
+                st.rerun()
+
+    active_tab = st.session_state["active_tab"]
+
+    if active_tab == "predict":
         with st.form("simple_price_form"):
             c1, c2 = st.columns(2)
 
@@ -497,7 +552,7 @@ def main() -> None:
             else:
                 m3.metric("Engine", "LightGBM")
 
-    with tab_batch:
+    elif active_tab == "batch":
         st.write(
             "Upload a CSV file containing the **7 minimum recommended columns** below for accurate predictions "
             "(or upload the full Kaggle `test.csv`). Any omitted optional columns are filled automatically."
@@ -662,12 +717,50 @@ def main() -> None:
                                 if cur_code != "USD":
                                     preview_df[f"TargetValue_{cur_code}"] = final_p * cur_rate
 
-                            c1, c2 = st.columns(2)
+                            c1, c2, c3, c4 = st.columns(4)
                             c1.metric("Rows Predicted", f"{len(submission_df):,}")
-                            avg_str = _format_currency(
-                                float(submission_df["TargetValue"].mean()), cur_code, cur_symbol, cur_rate
+                            c2.metric(
+                                f"Average ({cur_code})",
+                                _format_currency(float(submission_df["TargetValue"].mean()), cur_code, cur_symbol, cur_rate),
                             )
-                            c2.metric(f"Average Price ({cur_code})", avg_str)
+                            c3.metric(
+                                f"Median ({cur_code})",
+                                _format_currency(float(submission_df["TargetValue"].median()), cur_code, cur_symbol, cur_rate),
+                            )
+                            c4.metric(
+                                f"Max ({cur_code})",
+                                _format_currency(float(submission_df["TargetValue"].max()), cur_code, cur_symbol, cur_rate),
+                            )
+
+                            st.markdown("**Batch Price Distribution**")
+                            converted_vals = final_p * cur_rate
+                            if len(converted_vals) >= 2 and float(converted_vals.max()) > float(converted_vals.min()):
+                                counts, edges = np.histogram(converted_vals, bins=min(12, max(4, len(converted_vals) // 5)))
+                                bin_labels = [
+                                    f"{cur_symbol}{edges[i]:,.0f}-{cur_symbol}{edges[i + 1]:,.0f}"
+                                    for i in range(len(counts))
+                                ]
+                                dist_df = pd.DataFrame({"Price Range": bin_labels, "Machines": counts}).set_index("Price Range")
+                                st.bar_chart(dist_df)
+
+                            group_col = (
+                                "InventoryGroupCategory"
+                                if "InventoryGroupCategory" in raw_batch.columns
+                                else ("Spec_BaseClass" if "Spec_BaseClass" in raw_batch.columns else None)
+                            )
+                            if group_col is not None:
+                                st.markdown(f"**Breakdown by `{group_col}` (Top 10)**")
+                                grp_df = (
+                                    pd.DataFrame({group_col: raw_batch[group_col].fillna("Missing").astype(str), "Price": converted_vals})
+                                    .groupby(group_col, as_index=False)["Price"]
+                                    .agg(Count="count", Avg_Price="mean")
+                                    .sort_values("Count", ascending=False)
+                                    .head(10)
+                                )
+                                grp_df[f"Avg Price ({cur_code})"] = grp_df["Avg_Price"].map(lambda v: f"{cur_symbol}{v:,.0f}")
+                                st.dataframe(grp_df[[group_col, "Count", f"Avg Price ({cur_code})"]], use_container_width=True, hide_index=True)
+
+                            st.markdown("**Predictions Preview**")
                             st.dataframe(preview_df.head(15), use_container_width=True, hide_index=True)
                             st.download_button(
                                 label="Download submission.csv (Kaggle 2-column format)",
@@ -676,7 +769,7 @@ def main() -> None:
                                 mime="text/csv",
                             )
 
-    with tab_perf:
+    else:
         st.write("5-Fold Out-of-Fold (OOF) RMSLE across models (lower is better):")
         st.dataframe(VALIDATION_BENCHMARKS, use_container_width=True, hide_index=True)
         st.bar_chart(VALIDATION_BENCHMARKS.set_index("Model")["OOF RMSLE"])
