@@ -20,6 +20,8 @@ from preprocessing import predict_prices
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 ARTIFACTS_DIR = APP_DIR / "artifacts"
+REPORT_PATH = APP_DIR.parent / "report" / "24f1002802-report-2026t2.pdf"
+REPORT_VIEW_URL = "https://github.com/24f1002802/MLP_Project_T22026/blob/main/report/24f1002802-report-2026t2.pdf"
 
 ARTIFACT_FILES = {
     "preprocessing": "preprocessing_artifacts.joblib",
@@ -319,7 +321,9 @@ def main() -> None:
     st.markdown(
         """
         <style>
-        div[data-testid="stButton"] button {
+        div[data-testid="stButton"] button,
+        div[data-testid="stLinkButton"] a,
+        div[data-testid="stDownloadButton"] button {
             border-radius: 9999px !important;
             font-weight: 600 !important;
             padding: 0.45rem 1rem !important;
@@ -367,6 +371,22 @@ def main() -> None:
             ):
                 st.session_state["active_tab"] = "perf"
                 st.rerun()
+
+        rep1, rep2 = st.columns(2)
+        with rep1:
+            st.link_button("📄 View Report ↗", REPORT_VIEW_URL, use_container_width=True)
+        with rep2:
+            if REPORT_PATH.exists():
+                st.download_button(
+                    "⬇️ Download Report (PDF)",
+                    data=REPORT_PATH.read_bytes(),
+                    file_name=REPORT_PATH.name,
+                    mime="application/pdf",
+                    use_container_width=True,
+                    key="nav_download_report",
+                )
+            else:
+                st.button("⬇️ Download Report (PDF)", disabled=True, use_container_width=True)
 
     active_tab = st.session_state["active_tab"]
 
