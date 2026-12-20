@@ -269,11 +269,6 @@ def main() -> None:
             )
         st.divider()
         st.markdown("### **About Dataset**")
-        st.link_button(
-            "**Kaggle Dataset** ↗",
-            "https://www.kaggle.com/competitions/heavy-equipment-selling-price-prediction-challenge",
-            use_container_width=True,
-        )
         st.caption(
             "- **Train:** `138,701` rows × `50` cols (`0` duplicates)\n"
             "- **Test:** `15,000` rows × `49` cols\n"
