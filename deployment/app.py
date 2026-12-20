@@ -252,16 +252,15 @@ def _clean_select(label: str, options: list[Any], fallback: Any, key: str) -> st
 def main() -> None:
     st.set_page_config(
         page_title="Heavy Equipment Price Predictor",
-        page_icon="🚜",
         layout="centered",
     )
 
     with st.sidebar:
-        st.markdown("### 📑 Technical Report")
-        st.link_button("📄 View Report ↗", REPORT_VIEW_URL, use_container_width=True)
+        st.markdown("### **Technical Report**")
+        st.link_button("**View Report** ↗", REPORT_VIEW_URL, use_container_width=True)
         if REPORT_PATH.exists():
             st.download_button(
-                "⬇️ Download Report (PDF)",
+                "**Download Report (PDF)**",
                 data=REPORT_PATH.read_bytes(),
                 file_name=REPORT_PATH.name,
                 mime="application/pdf",
@@ -269,9 +268,9 @@ def main() -> None:
                 key="sidebar_download_report",
             )
         st.divider()
-        st.markdown("### 📊 About Dataset")
+        st.markdown("### **About Dataset**")
         st.link_button(
-            "🏆 Kaggle Dataset ↗",
+            "**Kaggle Dataset** ↗",
             "https://www.kaggle.com/competitions/heavy-equipment-selling-price-prediction-challenge",
             use_container_width=True,
         )
@@ -287,7 +286,7 @@ def main() -> None:
         """
         <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 0.6rem;">
             <h1 style="margin: 0; padding: 0; font-size: clamp(1.35rem, 3.8vw, 2.35rem); font-weight: 700; line-height: 1.15;">
-                🚜 Heavy Equipment<br>Price Predictor
+                Heavy Equipment<br>Price Predictor
             </h1>
             <div style="flex-shrink: 0; border: 1px solid rgba(148, 163, 184, 0.4); border-radius: 12px; padding: 10px 14px; font-size: 0.82rem; line-height: 1.45; text-align: left; background: rgba(148, 163, 184, 0.06);">
                 <div style="font-weight: 700; font-size: 0.92rem;">Shubham Yadav</div>
@@ -373,7 +372,7 @@ def main() -> None:
         nav1, nav2, nav3 = st.columns([1, 1.35, 1])
         with nav1:
             if st.button(
-                "🚜 Price Estimator",
+                "**Price Estimator**",
                 type="primary" if st.session_state["active_tab"] == "predict" else "secondary",
                 use_container_width=True,
                 key="nav_predict",
@@ -382,7 +381,7 @@ def main() -> None:
                 st.rerun()
         with nav2:
             if st.button(
-                "📂 Batch CSV Upload & Analysis",
+                "**Batch CSV Upload & Analysis**",
                 type="primary" if st.session_state["active_tab"] == "batch" else "secondary",
                 use_container_width=True,
                 key="nav_batch",
@@ -391,7 +390,7 @@ def main() -> None:
                 st.rerun()
         with nav3:
             if st.button(
-                "📊 Model Performance",
+                "**Model Performance**",
                 type="primary" if st.session_state["active_tab"] == "perf" else "secondary",
                 use_container_width=True,
                 key="nav_perf",
