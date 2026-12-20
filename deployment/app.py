@@ -256,6 +256,10 @@ def main() -> None:
         layout="centered",
     )
 
+    with st.sidebar:
+        st.markdown("### 📑 Technical Report")
+        st.link_button("📄 View Report ↗", REPORT_VIEW_URL, use_container_width=True)
+
     st.markdown(
         """
         <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 0.6rem;">
@@ -371,22 +375,6 @@ def main() -> None:
             ):
                 st.session_state["active_tab"] = "perf"
                 st.rerun()
-
-        rep1, rep2 = st.columns(2)
-        with rep1:
-            st.link_button("📄 View Report ↗", REPORT_VIEW_URL, use_container_width=True)
-        with rep2:
-            if REPORT_PATH.exists():
-                st.download_button(
-                    "⬇️ Download Report (PDF)",
-                    data=REPORT_PATH.read_bytes(),
-                    file_name=REPORT_PATH.name,
-                    mime="application/pdf",
-                    use_container_width=True,
-                    key="nav_download_report",
-                )
-            else:
-                st.button("⬇️ Download Report (PDF)", disabled=True, use_container_width=True)
 
     active_tab = st.session_state["active_tab"]
 
