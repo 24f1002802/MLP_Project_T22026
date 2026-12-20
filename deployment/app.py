@@ -259,6 +259,29 @@ def main() -> None:
     with st.sidebar:
         st.markdown("### 📑 Technical Report")
         st.link_button("📄 View Report ↗", REPORT_VIEW_URL, use_container_width=True)
+        if REPORT_PATH.exists():
+            st.download_button(
+                "⬇️ Download Report (PDF)",
+                data=REPORT_PATH.read_bytes(),
+                file_name=REPORT_PATH.name,
+                mime="application/pdf",
+                use_container_width=True,
+                key="sidebar_download_report",
+            )
+        st.divider()
+        st.markdown("### 📊 About Dataset")
+        st.link_button(
+            "🏆 Kaggle Dataset ↗",
+            "https://www.kaggle.com/competitions/heavy-equipment-selling-price-prediction-challenge",
+            use_container_width=True,
+        )
+        st.caption(
+            "- **Train:** `138,701` rows × `50` cols (`0` duplicates)\n"
+            "- **Test:** `15,000` rows × `49` cols\n"
+            "- **Date Range:** `1990-01-31` to `2013-04-28`\n"
+            "- **Target (`TargetValue`):** `$7,500 – $142,000` (median `$35,000`)\n"
+            "- **Metric:** `RMSLE` (`124` engineered features)"
+        )
 
     st.markdown(
         """
